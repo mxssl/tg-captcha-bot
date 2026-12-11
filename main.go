@@ -17,7 +17,7 @@ import (
 
 	"github.com/spf13/viper"
 	"golang.org/x/net/proxy"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // Config struct for toml config file
@@ -309,6 +309,9 @@ func allPermissions(allowed bool) tb.Rights {
 		CanInviteUsers:    allowed,
 		CanPinMessages:    allowed,
 		CanManageTopics:   allowed,
+		// Bot API 10.x member permissions; if omitted they'd be sent as false.
+		CanReactToMessages: allowed,
+		CanEditTag:         allowed,
 	}
 }
 
