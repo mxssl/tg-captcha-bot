@@ -4,7 +4,7 @@
 
 # Telegram Captcha Bot
 
-Telegram bot that validates new users that enter supergroup. Validation works like a simple captcha. Bot written in Go (Golang).
+Telegram bot that validates new users who join a supergroup. Validation works like a simple captcha. The bot is written in Go.
 
 The goal of this bot is to be as simple and minimal as possible.
 
@@ -21,13 +21,26 @@ This bot has been tested on several supergroups (2000+ people) for a long time a
 3. A new user enters your supergroup
 4. Bot restricts the user's ability to send messages
 5. Bot shows a welcome message and a captcha button to the user
-6. If the user doesn't press the button within 30 seconds then the user is banned by the bot
+6. If the user presses the button, the restriction is lifted
+7. If the user doesn't press the button within 30 seconds (configurable), the user is banned by the bot
 
 ## If you want to run your own instance of the bot
 
 - [Option 1 (the easiest one)](./INSTALL-1.md): docker-compose + already built docker container
 - [Option 2](./INSTALL-2.md): docker-compose + build your own docker container
-- [Option 3](./INSTALL-3.md): systemd
+- [Option 3](./INSTALL-3.md): systemd + prebuilt binary
+
+Prebuilt binaries for Linux `amd64` and `arm64` are attached to every [GitHub release](https://github.com/mxssl/tg-captcha-bot/releases/latest), and multi-arch container images are published to [Docker Hub](https://hub.docker.com/r/mxssl/tg-captcha-bot).
+
+### Container image
+
+- Based on [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian13`: no shell, no package manager
+- Runs as non-root user `nonroot` (UID 65532)
+- Statically linked, stripped binary built with `-trimpath`
+- Base images are pinned by digest and kept up to date by Dependabot
+- Published with SBOM and build provenance attestations
+
+The default config is baked into the image at `/config.toml`; mount your own file over it (read-only is fine).
 
 ## Commands
 
@@ -42,7 +55,7 @@ The bot uses a TOML configuration file and environment variables.
 | Variable      | Required | Description                                                            |
 | ------------- | -------- | ---------------------------------------------------------------------- |
 | `TGTOKEN`     | Yes      | Telegram bot token from [@BotFather](https://t.me/BotFather)           |
-| `CONFIG_PATH` | No       | Directory path containing `config.toml`. Defaults to current directory |
+| `CONFIG_PATH` | No       | Directory containing `config.toml`. The current directory is also searched |
 
 ### Configuration File Options
 
@@ -91,3 +104,20 @@ With the default configuration:
 3. User has 30 seconds to press the button
 4. **If user passes**: Challenge message is edited to show "User passed the validation."
 5. **If user fails**: User is banned forever, challenge message is deleted
+
+## Development
+
+Requirements: Go 1.27.5+ and, optionally, [golangci-lint](https://golangci-lint.run) and Docker.
+
+```bash
+make build   # build ./bot
+make test    # run unit tests
+make lint    # run golangci-lint
+docker build -t tg-captcha-bot .
+```
+
+Releases are fully automated: pushing a `v*` tag builds the binaries with GoReleaser and publishes the multi-arch Docker image.
+
+## License
+
+[MIT](./LICENSE)

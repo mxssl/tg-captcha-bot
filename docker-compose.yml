@@ -5,7 +5,12 @@ services:
       dockerfile: Dockerfile
     image: tg-captcha-bot:latest
     volumes:
-      - ./config.toml:/config.toml
+      - ./config.toml:/config.toml:ro
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       TGTOKEN: <your_telegram_bot_token_here>

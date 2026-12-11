@@ -2,14 +2,13 @@ BINARY_NAME=bot
 CURRENT_DIR=$(shell pwd)
 TAG=$(shell git describe --tags --exact-match)
 DOCKER_REGISTRY=mxssl
-export GO111MODULE=on
 
-.PHONY: all build clean lint critic test
+.PHONY: all build clean lint test tidy update-deps github-release-dry github-release docker-release
 
 all: build
 
 build:
-	go build -v -o ${BINARY_NAME}
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ${BINARY_NAME}
 
 clean:
 	rm -f ${BINARY_NAME}
@@ -20,14 +19,12 @@ lint:
 test:
 	go test -v ./...
 
-init:
-	go mod init
-
 tidy:
 	go mod tidy
 
 update-deps:
-	go get -u ./...
+	go get -u -t ./...
+	go mod tidy
 
 github-release-dry:
 	@echo "TAG: ${TAG}"
@@ -37,6 +34,7 @@ github-release:
 	@echo "TAG: ${TAG}"
 	goreleaser release --clean
 
+# Manual fallback only; CI publishes images via .github/workflows/release.yml
 docker-release:
 	@echo "Registry: ${DOCKER_REGISTRY}"
 	@echo "TAG: ${TAG}"

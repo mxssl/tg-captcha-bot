@@ -13,12 +13,15 @@ git clone https://github.com/mxssl/tg-captcha-bot.git
 cd tg-captcha-bot
 ```
 
-2. Download the v1.1.19 bot binary and move it to the needed directory. The commands below are for Linux amd64; for Linux arm64, replace `linux_amd64` with `linux_arm64` in both archive names.
+2. Download the v1.1.21 bot binary and move it to the needed directory. The commands below are for Linux amd64; for Linux arm64, replace `linux_amd64` with `linux_arm64` in both archive names.
 
 ```bash
-wget https://github.com/mxssl/tg-captcha-bot/releases/download/v1.1.19/tg-captcha-bot_1.1.19_linux_amd64.tar.gz
+wget https://github.com/mxssl/tg-captcha-bot/releases/download/v1.1.21/tg-captcha-bot_1.1.21_linux_amd64.tar.gz
+wget https://github.com/mxssl/tg-captcha-bot/releases/download/v1.1.21/checksums.txt
 
-tar xvzf tg-captcha-bot_1.1.19_linux_amd64.tar.gz
+sha256sum --check --ignore-missing checksums.txt
+
+tar xvzf tg-captcha-bot_1.1.21_linux_amd64.tar.gz
 
 mv tg-captcha-bot /usr/local/bin/tg-captcha-bot
 
@@ -36,7 +39,7 @@ Before starting, edit `/etc/tg-captcha-bot/config.toml` using the [configuration
 
 4. Create systemd unit file `/etc/systemd/system/tg-captcha-bot.service`
 
-```bash
+```ini
 [Unit]
 Description=tg-captcha-bot
 Wants=network-online.target
@@ -47,6 +50,11 @@ Environment="TGTOKEN=your_token"
 Environment="CONFIG_PATH=/etc/tg-captcha-bot"
 Type=simple
 ExecStart=/usr/local/bin/tg-captcha-bot
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 
 Restart=always
 RestartSec=3s
@@ -54,6 +62,8 @@ RestartSec=3s
 [Install]
 WantedBy=multi-user.target
 ```
+
+The `DynamicUser=` and `Protect*=` options run the bot as an unprivileged, sandboxed user. The config file only needs to be world-readable (`chmod 644 /etc/tg-captcha-bot/config.toml`).
 
 5. Reload configuration and restart service
 
