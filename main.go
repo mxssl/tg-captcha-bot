@@ -17,7 +17,7 @@ import (
 
 	"github.com/spf13/viper"
 	"golang.org/x/net/proxy"
-	tb "gopkg.in/tucnak/telebot.v2"
+	tb "gopkg.in/telebot.v3"
 )
 
 // Config struct for toml config file
@@ -44,12 +44,18 @@ type Config struct {
 const (
 	tgtoken    = "TGTOKEN"
 	configPath = "CONFIG_PATH"
+
+	// shutdownTimeout caps how long we wait for an in-flight long poll.
+	shutdownTimeout = 3 * time.Second
+	// httpTimeout matches telebot's default client timeout.
+	httpTimeout = time.Minute
 )
 
 var (
 	config            Config
 	pendingChallenges sync.Map // chatUser -> challenge message ID
 	bannedUsers       sync.Map // chatUser -> *bannedEntry, for join/leave message cleanup
+	startedJoins      sync.Map // joinKey -> struct{}, dedupes multi-user join updates
 	bot               *tb.Bot
 
 	tokenRe = regexp.MustCompile(`^[0-9]+:.+$`)
@@ -90,13 +96,7 @@ func main() {
 	bot.Handle(tb.OnCallback, passChallenge)
 	bot.Handle(tb.OnUserLeft, handleUserLeft)
 
-	bot.Handle("/healthz", func(m *tb.Message) {
-		msg := "I'm OK"
-		if _, err := bot.Send(m.Chat, msg); err != nil {
-			log.Println(err)
-		}
-		log.Printf("Healthz request from user: %v\n in chat: %v", m.Sender, m.Chat)
-	})
+	bot.Handle("/healthz", healthz)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -106,7 +106,16 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("Shutdown signal received, exiting...")
-	bot.Stop()
+	stopped := make(chan struct{})
+	go func() {
+		bot.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(shutdownTimeout):
+		log.Println("Poller didn't stop in time, exiting anyway")
+	}
 }
 
 // chatUser identifies a user within a specific chat, so captcha state
@@ -114,6 +123,12 @@ func main() {
 type chatUser struct {
 	chat int64
 	user int64
+}
+
+// joinKey identifies a join service message.
+type joinKey struct {
+	chat int64
+	msg  int
 }
 
 // bannedEntry marks a user banned by the bot so the resulting
@@ -124,35 +139,69 @@ type bannedEntry struct{}
 // service message arrives (e.g. the user had already left).
 const bannedTTL = time.Minute
 
-func challengeUser(m *tb.Message) {
-	if m.UserJoined == nil || m.Sender == nil || m.UserJoined.ID != m.Sender.ID {
-		return
-	}
-	log.Printf("User: %v joined the chat: %v", m.UserJoined, m.Chat)
+func healthz(c tb.Context) error {
+	log.Printf("Healthz request from user: %v in chat: %v", c.Sender(), c.Chat())
+	return c.Send("I'm OK")
+}
 
-	if member, err := bot.ChatMemberOf(m.Chat, m.UserJoined); err == nil {
+// joinedSelf returns the user from a join message who joined on their own.
+// Users added by someone else are trusted and not challenged. telebot
+// reuses one Message across concurrent handlers for multi-user joins, so
+// the full UsersJoined list is inspected here instead of m.UserJoined.
+func joinedSelf(m *tb.Message) *tb.User {
+	if m == nil || m.Sender == nil {
+		return nil
+	}
+	for i := range m.UsersJoined {
+		if m.UsersJoined[i].ID == m.Sender.ID {
+			return &m.UsersJoined[i]
+		}
+	}
+	// Only fall back to UserJoined when there is no list: for list-only
+	// updates telebot writes UserJoined concurrently with this handler.
+	if len(m.UsersJoined) == 0 && m.UserJoined != nil && m.UserJoined.ID == m.Sender.ID {
+		return m.UserJoined
+	}
+	return nil
+}
+
+func challengeUser(c tb.Context) error {
+	m := c.Message()
+	user := joinedSelf(m)
+	if user == nil || m.Chat == nil {
+		return nil
+	}
+	key := chatUser{chat: m.Chat.ID, user: user.ID}
+	// Multi-user joins fire this handler once per user with the same message;
+	// only the first invocation for this message may start a challenge.
+	if _, dup := startedJoins.LoadOrStore(joinKey{chat: m.Chat.ID, msg: m.ID}, struct{}{}); dup {
+		return nil
+	}
+	time.AfterFunc(bannedTTL, func() { startedJoins.Delete(joinKey{chat: m.Chat.ID, msg: m.ID}) })
+
+	log.Printf("User: %v joined the chat: %v", user, m.Chat)
+
+	if member, err := bot.ChatMemberOf(m.Chat, user); err == nil {
 		if member.Role == tb.Restricted {
-			log.Printf("User: %v already restricted in chat: %v", m.UserJoined, m.Chat)
-			return
+			log.Printf("User: %v already restricted in chat: %v", user, m.Chat)
+			return nil
 		}
 	}
 
-	if err := setPermissions(m.Chat, m.UserJoined, false); err != nil {
-		log.Printf("Can't restrict user %v in chat %v: %v", m.UserJoined, m.Chat, err)
+	if err := setPermissions(m.Chat, user, false); err != nil {
+		log.Printf("Can't restrict user %v in chat %v: %v", user, m.Chat, err)
 	}
 
-	inlineKeys := [][]tb.InlineButton{{tb.InlineButton{
+	markup := &tb.ReplyMarkup{InlineKeyboard: [][]tb.InlineButton{{{
 		Unique: "challenge_btn",
 		Text:   config.ButtonText,
-	}}}
+	}}}}
 
-	challengeMsg, err := bot.Reply(m, config.WelcomeMessage, &tb.ReplyMarkup{InlineKeyboard: inlineKeys})
+	challengeMsg, err := bot.Reply(m, config.WelcomeMessage, markup)
 	if err != nil {
-		log.Printf("Can't send challenge msg: %v", err)
-		return
+		return fmt.Errorf("can't send challenge msg: %w", err)
 	}
 
-	key := chatUser{chat: m.Chat.ID, user: m.UserJoined.ID}
 	pendingChallenges.Store(key, challengeMsg.ID)
 
 	time.AfterFunc(config.welcomeTimeout, func() {
@@ -161,125 +210,112 @@ func challengeUser(m *tb.Message) {
 		if !pendingChallenges.CompareAndDelete(key, challengeMsg.ID) {
 			return
 		}
-
-		if config.DeleteJoinMsgOnFail == "yes" {
-			marker := &bannedEntry{}
-			bannedUsers.Store(key, marker)
-			time.AfterFunc(bannedTTL, func() { bannedUsers.CompareAndDelete(key, marker) })
-		}
-		chatMember := tb.ChatMember{User: m.UserJoined, RestrictedUntil: getBanDuration()}
-		if err := bot.Ban(m.Chat, &chatMember); err != nil {
-			log.Printf("Can't ban user %v in chat %v: %v", m.UserJoined, m.Chat, err)
-			bannedUsers.Delete(key)
-		}
-
-		switch config.FailMessageStrategy {
-		case "show":
-			if _, err := bot.Edit(challengeMsg, config.AfterFailMessage); err != nil {
-				log.Println(err)
-			}
-		case "del":
-			if err := bot.Delete(challengeMsg); err != nil {
-				log.Println(err)
-			}
-		}
-		// Delete join message if configured (prevents spam advertising via usernames)
-		if config.DeleteJoinMsgOnFail == "yes" {
-			if err := bot.Delete(m); err != nil {
-				log.Println(err)
-			}
-		}
-
-		log.Printf("User: %v was banned in chat: %v for: %v minutes", m.UserJoined, m.Chat, config.BanDurations)
+		failChallenge(m, user, challengeMsg, key)
 	})
+	return nil
+}
+
+// failChallenge bans a user who didn't pass in time and cleans up messages.
+func failChallenge(joinMsg *tb.Message, user *tb.User, challengeMsg *tb.Message, key chatUser) {
+	if config.DeleteJoinMsgOnFail == "yes" {
+		marker := &bannedEntry{}
+		bannedUsers.Store(key, marker)
+		time.AfterFunc(bannedTTL, func() { bannedUsers.CompareAndDelete(key, marker) })
+	}
+	member := &tb.ChatMember{User: user, RestrictedUntil: getBanDuration()}
+	if err := bot.Ban(joinMsg.Chat, member); err != nil {
+		log.Printf("Can't ban user %v in chat %v: %v", user, joinMsg.Chat, err)
+		bannedUsers.Delete(key)
+	}
+
+	switch config.FailMessageStrategy {
+	case "show":
+		if _, err := bot.Edit(challengeMsg, config.AfterFailMessage); err != nil {
+			log.Println(err)
+		}
+	case "del":
+		if err := bot.Delete(challengeMsg); err != nil {
+			log.Println(err)
+		}
+	}
+	// Delete join message if configured (prevents spam advertising via usernames)
+	if config.DeleteJoinMsgOnFail == "yes" {
+		if err := bot.Delete(joinMsg); err != nil {
+			log.Println(err)
+		}
+	}
+
+	log.Printf("User: %v was banned in chat: %v for: %v minutes", user, joinMsg.Chat, config.BanDurations)
 }
 
 // passChallenge is used when user passed the validation
-func passChallenge(c *tb.Callback) {
-	if c.Message == nil || c.Message.Chat == nil || c.Sender == nil {
-		return
+func passChallenge(c tb.Context) error {
+	cb := c.Callback()
+	if cb == nil || cb.Message == nil || cb.Message.Chat == nil || cb.Sender == nil {
+		return nil
 	}
-	key := chatUser{chat: c.Message.Chat.ID, user: c.Sender.ID}
-	if !pendingChallenges.CompareAndDelete(key, c.Message.ID) {
-		if err := bot.Respond(c, &tb.CallbackResponse{Text: "This button isn't for you"}); err != nil {
-			log.Println(err)
-		}
-		return
+	key := chatUser{chat: cb.Message.Chat.ID, user: cb.Sender.ID}
+	if !pendingChallenges.CompareAndDelete(key, cb.Message.ID) {
+		return c.Respond(&tb.CallbackResponse{Text: "This button isn't for you"})
 	}
 
-	if err := setPermissions(c.Message.Chat, c.Sender, true); err != nil {
-		log.Printf("Can't lift restrictions for user %v in chat %v: %v", c.Sender, c.Message.Chat, err)
+	if err := setPermissions(cb.Message.Chat, cb.Sender, true); err != nil {
+		log.Printf("Can't lift restrictions for user %v in chat %v: %v", cb.Sender, cb.Message.Chat, err)
 	}
 
 	switch config.SuccessMessageStrategy {
 	case "show":
-		if _, err := bot.Edit(c.Message, config.AfterSuccessMessage); err != nil {
+		if _, err := bot.Edit(cb.Message, config.AfterSuccessMessage); err != nil {
 			log.Println(err)
 		}
 	case "del":
-		if err := bot.Delete(c.Message); err != nil {
+		if err := bot.Delete(cb.Message); err != nil {
 			log.Println(err)
 		}
 	}
 
-	log.Printf("User: %v passed the challenge in chat: %v", c.Sender, c.Message.Chat)
-	if err := bot.Respond(c, &tb.CallbackResponse{Text: "Validation passed!"}); err != nil {
-		log.Println(err)
-	}
+	log.Printf("User: %v passed the challenge in chat: %v", cb.Sender, cb.Message.Chat)
+	return c.Respond(&tb.CallbackResponse{Text: "Validation passed!"})
 }
 
 // handleUserLeft deletes the "bot removed user" message for banned users
-func handleUserLeft(m *tb.Message) {
-	if m.UserLeft == nil || m.Chat == nil {
-		return
+func handleUserLeft(c tb.Context) error {
+	m := c.Message()
+	if m == nil || m.UserLeft == nil || m.Chat == nil {
+		return nil
 	}
 	if _, wasBanned := bannedUsers.LoadAndDelete(chatUser{chat: m.Chat.ID, user: m.UserLeft.ID}); wasBanned {
-		if err := bot.Delete(m); err != nil {
-			log.Println(err)
-		}
+		return bot.Delete(m)
 	}
+	return nil
 }
 
-// chatPermissions mirrors the Bot API ChatPermissions object. telebot.v2
-// predates it and sends legacy top-level fields, so it is sent explicitly.
-type chatPermissions struct {
-	CanSendMessages       bool `json:"can_send_messages"`
-	CanSendAudios         bool `json:"can_send_audios"`
-	CanSendDocuments      bool `json:"can_send_documents"`
-	CanSendPhotos         bool `json:"can_send_photos"`
-	CanSendVideos         bool `json:"can_send_videos"`
-	CanSendVideoNotes     bool `json:"can_send_video_notes"`
-	CanSendVoiceNotes     bool `json:"can_send_voice_notes"`
-	CanSendPolls          bool `json:"can_send_polls"`
-	CanSendOtherMessages  bool `json:"can_send_other_messages"`
-	CanAddWebPagePreviews bool `json:"can_add_web_page_previews"`
-}
-
-func allPermissions(allowed bool) chatPermissions {
-	return chatPermissions{
-		CanSendMessages:       allowed,
-		CanSendAudios:         allowed,
-		CanSendDocuments:      allowed,
-		CanSendPhotos:         allowed,
-		CanSendVideos:         allowed,
-		CanSendVideoNotes:     allowed,
-		CanSendVoiceNotes:     allowed,
-		CanSendPolls:          allowed,
-		CanSendOtherMessages:  allowed,
-		CanAddWebPagePreviews: allowed,
+// allPermissions returns a ChatPermissions set with every member permission
+// set to allowed. Passing true for all permissions lifts restrictions; the
+// chat's default permissions still apply on top.
+func allPermissions(allowed bool) tb.Rights {
+	return tb.Rights{
+		CanSendMessages:   allowed,
+		CanSendAudios:     allowed,
+		CanSendDocuments:  allowed,
+		CanSendPhotos:     allowed,
+		CanSendVideos:     allowed,
+		CanSendVideoNotes: allowed,
+		CanSendVoiceNotes: allowed,
+		CanSendPolls:      allowed,
+		CanSendOther:      allowed,
+		CanAddPreviews:    allowed,
+		CanChangeInfo:     allowed,
+		CanInviteUsers:    allowed,
+		CanPinMessages:    allowed,
+		CanManageTopics:   allowed,
 	}
 }
 
 // setPermissions mutes the user (allowed=false) or lifts all restrictions
-// (allowed=true) via restrictChatMember. until_date 0 means "forever".
+// (allowed=true). RestrictedUntil 0 means "forever".
 func setPermissions(chat *tb.Chat, user *tb.User, allowed bool) error {
-	_, err := bot.Raw("restrictChatMember", map[string]any{
-		"chat_id":     chat.ID,
-		"user_id":     user.ID,
-		"permissions": allPermissions(allowed),
-		"until_date":  0,
-	})
-	return err
+	return bot.Restrict(chat, &tb.ChatMember{User: user, Rights: allPermissions(allowed)})
 }
 
 func readConfig() (err error) {
@@ -364,6 +400,7 @@ func initSocks5Client() (*http.Client, error) {
 	}
 
 	return &http.Client{
+		Timeout:   httpTimeout,
 		Transport: &http.Transport{DialContext: ctxDialer.DialContext},
 	}, nil
 }
