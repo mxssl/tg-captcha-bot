@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/spf13/viper v1.21.0
 	golang.org/x/net v0.65.0
-	gopkg.in/telebot.v3 v3.3.8
+	gopkg.in/telebot.v4 v4.0.1
 )
 
 require (

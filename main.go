@@ -17,7 +17,7 @@ import (
 
 	"github.com/spf13/viper"
 	"golang.org/x/net/proxy"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // Config struct for toml config file
