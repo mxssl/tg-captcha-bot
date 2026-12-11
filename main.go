@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -14,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pkg/errors"
 	"github.com/spf13/viper"
 	"golang.org/x/net/proxy"
 	tb "gopkg.in/tucnak/telebot.v2"
@@ -41,12 +41,19 @@ type Config struct {
 	banDuration    time.Duration
 }
 
-var config Config
-var passedUsers = sync.Map{}
-var bannedUsers = sync.Map{} // tracks users banned by the bot for join message cleanup
-var bot *tb.Bot
-var tgtoken = "TGTOKEN"
-var configPath = "CONFIG_PATH"
+const (
+	tgtoken    = "TGTOKEN"
+	configPath = "CONFIG_PATH"
+)
+
+var (
+	config      Config
+	passedUsers sync.Map
+	bannedUsers sync.Map // tracks users banned by the bot for join message cleanup
+	bot         *tb.Bot
+
+	tokenRe = regexp.MustCompile(`^[0-9]+:.+$`)
+)
 
 func init() {
 	err := readConfig()
@@ -60,11 +67,10 @@ func main() {
 	if err != nil {
 		log.Fatalln(err)
 	}
-	log.Printf("Telegram Bot Token [%v] successfully obtained from env variable $TGTOKEN\n", token)
+	log.Println("Telegram Bot Token successfully obtained from env variable $TGTOKEN")
 
 	var httpClient *http.Client
 	if config.UseSocks5Proxy == "yes" {
-		var err error
 		httpClient, err = initSocks5Client()
 		if err != nil {
 			log.Fatalln(err)
@@ -92,15 +98,15 @@ func main() {
 		log.Printf("Healthz request from user: %v\n in chat: %v", m.Sender, m.Chat)
 	})
 
-	log.Println("Bot started!")
-	go func() {
-		bot.Start()
-	}()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, syscall.SIGINT, syscall.SIGTERM)
-	<-signalChan
+	log.Println("Bot started!")
+	go bot.Start()
+
+	<-ctx.Done()
 	log.Println("Shutdown signal received, exiting...")
+	bot.Stop()
 }
 
 func challengeUser(m *tb.Message) {
@@ -116,7 +122,7 @@ func challengeUser(m *tb.Message) {
 		}
 	}
 
-	newChatMember := tb.ChatMember{User: m.UserJoined, RestrictedUntil: tb.Forever(), Rights: tb.Rights{CanSendMessages: false}}
+	newChatMember := tb.ChatMember{User: m.UserJoined, RestrictedUntil: tb.Forever(), CanSendMessages: false}
 	err := bot.Restrict(m.Chat, &newChatMember)
 	if err != nil {
 		log.Println(err)
@@ -174,6 +180,9 @@ func challengeUser(m *tb.Message) {
 
 // passChallenge is used when user passed the validation
 func passChallenge(c *tb.Callback) {
+	if c.Message == nil || c.Message.ReplyTo == nil || c.Message.ReplyTo.Sender == nil {
+		return
+	}
 	if c.Message.ReplyTo.Sender.ID != c.Sender.ID {
 		err := bot.Respond(c, &tb.CallbackResponse{Text: "This button isn't for you"})
 		if err != nil {
@@ -197,7 +206,7 @@ func passChallenge(c *tb.Callback) {
 	}
 
 	log.Printf("User: %v passed the challenge in chat: %v", c.Sender, c.Message.Chat)
-	newChatMember := tb.ChatMember{User: c.Sender, RestrictedUntil: tb.Forever(), Rights: tb.Rights{CanSendMessages: true}}
+	newChatMember := tb.ChatMember{User: c.Sender, RestrictedUntil: tb.Forever(), CanSendMessages: true}
 	err := bot.Promote(c.Message.Chat, &newChatMember)
 	if err != nil {
 		log.Println(err)
@@ -253,7 +262,7 @@ func (c *Config) validateDurations() error {
 	const maxTimeoutSeconds = int64(1<<63-1) / int64(time.Second)
 	n, err := strconv.ParseInt(c.WelcomeTimeout, 10, 64)
 	if err != nil || n < 1 || n > maxTimeoutSeconds {
-		return errors.Errorf("welcome_timeout must be an integer from 1 to %d seconds, got %q", maxTimeoutSeconds, c.WelcomeTimeout)
+		return fmt.Errorf("welcome_timeout must be an integer from 1 to %d seconds, got %q", maxTimeoutSeconds, c.WelcomeTimeout)
 	}
 	c.welcomeTimeout = time.Duration(n) * time.Second
 
@@ -266,7 +275,7 @@ func (c *Config) validateDurations() error {
 	const maxBanMinutes = 366 * 24 * 60
 	n, err = strconv.ParseInt(c.BanDurations, 10, 64)
 	if err != nil || n < 1 || n > maxBanMinutes {
-		return errors.Errorf("ban_duration must be \"forever\" or an integer from 1 to %d minutes, got %q", maxBanMinutes, c.BanDurations)
+		return fmt.Errorf("ban_duration must be \"forever\" or an integer from 1 to %d minutes, got %q", maxBanMinutes, c.BanDurations)
 	}
 	c.banDuration = time.Duration(n) * time.Minute
 	return nil
@@ -275,16 +284,10 @@ func (c *Config) validateDurations() error {
 func getToken(key string) (string, error) {
 	token, ok := os.LookupEnv(key)
 	if !ok {
-		err := errors.Errorf("Env variable %v isn't set!", key)
-		return "", err
+		return "", fmt.Errorf("env variable %s isn't set", key)
 	}
-	match, err := regexp.MatchString(`^[0-9]+:.*$`, token)
-	if err != nil {
-		return "", err
-	}
-	if !match {
-		err := errors.Errorf("Telegram Bot Token [%v] is incorrect. Token doesn't comply with regexp: `^[0-9]+:.*$`. Please, provide a correct Telegram Bot Token through env variable TGTOKEN", token)
-		return "", err
+	if !tokenRe.MatchString(token) {
+		return "", errors.New("telegram bot token is malformed: expected format <bot_id>:<secret>; provide a correct token through env variable TGTOKEN")
 	}
 	return token, nil
 }
@@ -297,19 +300,21 @@ func getBanDuration() int64 {
 }
 
 func initSocks5Client() (*http.Client, error) {
-	addr := fmt.Sprintf("%s:%s", config.Socks5Address, config.Socks5Port)
-	dialer, err := proxy.SOCKS5("tcp", addr, &proxy.Auth{User: config.Socks5Login, Password: config.Socks5Password}, proxy.Direct)
+	addr := net.JoinHostPort(config.Socks5Address, config.Socks5Port)
+	var auth *proxy.Auth
+	if config.Socks5Login != "" || config.Socks5Password != "" {
+		auth = &proxy.Auth{User: config.Socks5Login, Password: config.Socks5Password}
+	}
+	dialer, err := proxy.SOCKS5("tcp", addr, auth, proxy.Direct)
 	if err != nil {
 		return nil, fmt.Errorf("cannot init socks5 proxy client dialer: %w", err)
 	}
-
-	httpTransport := &http.Transport{}
-	httpClient := &http.Client{Transport: httpTransport}
-	dialContext := func(ctx context.Context, network, address string) (net.Conn, error) {
-		return dialer.Dial(network, address)
+	ctxDialer, ok := dialer.(proxy.ContextDialer)
+	if !ok {
+		return nil, errors.New("socks5 dialer does not support DialContext")
 	}
 
-	httpTransport.DialContext = dialContext
-
-	return httpClient, nil
+	return &http.Client{
+		Transport: &http.Transport{DialContext: ctxDialer.DialContext},
+	}, nil
 }

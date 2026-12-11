@@ -1,3 +1,6 @@
-bot
-dist
-.git
+*
+!go.mod
+!go.sum
+!*.go
+!config.toml
+*_test.go
