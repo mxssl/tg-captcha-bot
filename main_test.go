@@ -164,6 +164,7 @@ func TestJoinedSelf(t *testing.T) {
 		{"added by other", &tb.Message{Sender: &other, UserJoined: &self}, 0},
 		{"list contains self", &tb.Message{Sender: &self, UserJoined: &other, UsersJoined: []tb.User{other, self}}, 1},
 		{"list without self", &tb.Message{Sender: &other, UsersJoined: []tb.User{self}}, 0},
+		{"list ignores UserJoined", &tb.Message{Sender: &self, UserJoined: &self, UsersJoined: []tb.User{other}}, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -44,6 +44,11 @@ type Config struct {
 const (
 	tgtoken    = "TGTOKEN"
 	configPath = "CONFIG_PATH"
+
+	// shutdownTimeout caps how long we wait for an in-flight long poll.
+	shutdownTimeout = 3 * time.Second
+	// httpTimeout matches telebot's default client timeout.
+	httpTimeout = time.Minute
 )
 
 var (
@@ -101,7 +106,16 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("Shutdown signal received, exiting...")
-	bot.Stop()
+	stopped := make(chan struct{})
+	go func() {
+		bot.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(shutdownTimeout):
+		log.Println("Poller didn't stop in time, exiting anyway")
+	}
 }
 
 // chatUser identifies a user within a specific chat, so captcha state
@@ -143,7 +157,9 @@ func joinedSelf(m *tb.Message) *tb.User {
 			return &m.UsersJoined[i]
 		}
 	}
-	if m.UserJoined != nil && m.UserJoined.ID == m.Sender.ID {
+	// Only fall back to UserJoined when there is no list: for list-only
+	// updates telebot writes UserJoined concurrently with this handler.
+	if len(m.UsersJoined) == 0 && m.UserJoined != nil && m.UserJoined.ID == m.Sender.ID {
 		return m.UserJoined
 	}
 	return nil
@@ -384,6 +400,7 @@ func initSocks5Client() (*http.Client, error) {
 	}
 
 	return &http.Client{
+		Timeout:   httpTimeout,
 		Transport: &http.Transport{DialContext: ctxDialer.DialContext},
 	}, nil
 }
