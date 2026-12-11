@@ -107,6 +107,8 @@ With the default configuration:
 
 ## Development
 
+The bot is built on [telebot v3](https://github.com/tucnak/telebot) and the Telegram Bot API.
+
 Requirements: Go 1.27.5+ and, optionally, [golangci-lint](https://golangci-lint.run) and Docker.
 
 ```bash

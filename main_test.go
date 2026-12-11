@@ -1,13 +1,14 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	tb "gopkg.in/telebot.v3"
 )
 
 func TestReadConfig(t *testing.T) {
@@ -127,21 +128,52 @@ func TestIncorrectToken(t *testing.T) {
 
 func TestAllPermissions(t *testing.T) {
 	for _, allowed := range []bool{true, false} {
-		data, err := json.Marshal(allPermissions(allowed))
-		if err != nil {
-			t.Fatal(err)
+		r := allPermissions(allowed)
+		perms := map[string]bool{
+			"messages": r.CanSendMessages, "audios": r.CanSendAudios,
+			"documents": r.CanSendDocuments, "photos": r.CanSendPhotos,
+			"videos": r.CanSendVideos, "video_notes": r.CanSendVideoNotes,
+			"voice_notes": r.CanSendVoiceNotes, "polls": r.CanSendPolls,
+			"other": r.CanSendOther, "previews": r.CanAddPreviews,
+			"change_info": r.CanChangeInfo, "invite": r.CanInviteUsers,
+			"pin": r.CanPinMessages, "topics": r.CanManageTopics,
 		}
-		var got map[string]bool
-		if err := json.Unmarshal(data, &got); err != nil {
-			t.Fatal(err)
-		}
-		if len(got) != 10 {
-			t.Fatalf("expected 10 permission fields, got %d: %s", len(got), data)
-		}
-		for k, v := range got {
+		for k, v := range perms {
 			if v != allowed {
-				t.Errorf("%s = %v, want %v", k, v, allowed)
+				t.Errorf("allowed=%v: %s = %v", allowed, k, v)
 			}
 		}
+		// Admin-only rights must never be granted.
+		if r.CanPromoteMembers || r.CanRestrictMembers || r.CanDeleteMessages {
+			t.Errorf("allowed=%v: admin rights set: %+v", allowed, r)
+		}
+	}
+}
+
+func TestJoinedSelf(t *testing.T) {
+	self := tb.User{ID: 1}
+	other := tb.User{ID: 2}
+	tests := []struct {
+		name string
+		m    *tb.Message
+		want int64
+	}{
+		{"nil", nil, 0},
+		{"no sender", &tb.Message{UserJoined: &self}, 0},
+		{"self single", &tb.Message{Sender: &self, UserJoined: &self}, 1},
+		{"added by other", &tb.Message{Sender: &other, UserJoined: &self}, 0},
+		{"list contains self", &tb.Message{Sender: &self, UserJoined: &other, UsersJoined: []tb.User{other, self}}, 1},
+		{"list without self", &tb.Message{Sender: &other, UsersJoined: []tb.User{self}}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got int64
+			if u := joinedSelf(tt.m); u != nil {
+				got = u.ID
+			}
+			if got != tt.want {
+				t.Fatalf("joinedSelf = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }

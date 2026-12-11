@@ -19,7 +19,7 @@ cd tg-captcha-bot
 ```yaml
 services:
   tg-captcha-bot:
-    image: mxssl/tg-captcha-bot:v1.1.21
+    image: mxssl/tg-captcha-bot:v1.2.0
     volumes:
       - ./config.toml:/config.toml:ro
     restart: unless-stopped

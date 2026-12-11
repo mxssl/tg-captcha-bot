@@ -13,15 +13,15 @@ git clone https://github.com/mxssl/tg-captcha-bot.git
 cd tg-captcha-bot
 ```
 
-2. Download the v1.1.21 bot binary and move it to the needed directory. The commands below are for Linux amd64; for Linux arm64, replace `linux_amd64` with `linux_arm64` in both archive names.
+2. Download the v1.2.0 bot binary and move it to the needed directory. The commands below are for Linux amd64; for Linux arm64, replace `linux_amd64` with `linux_arm64` in both archive names.
 
 ```bash
-wget https://github.com/mxssl/tg-captcha-bot/releases/download/v1.1.21/tg-captcha-bot_1.1.21_linux_amd64.tar.gz
-wget https://github.com/mxssl/tg-captcha-bot/releases/download/v1.1.21/checksums.txt
+wget https://github.com/mxssl/tg-captcha-bot/releases/download/v1.2.0/tg-captcha-bot_1.2.0_linux_amd64.tar.gz
+wget https://github.com/mxssl/tg-captcha-bot/releases/download/v1.2.0/checksums.txt
 
 sha256sum --check --ignore-missing checksums.txt
 
-tar xvzf tg-captcha-bot_1.1.21_linux_amd64.tar.gz
+tar xvzf tg-captcha-bot_1.2.0_linux_amd64.tar.gz
 
 mv tg-captcha-bot /usr/local/bin/tg-captcha-bot
 
