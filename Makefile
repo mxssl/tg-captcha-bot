@@ -34,6 +34,7 @@ github-release:
 	@echo "TAG: ${TAG}"
 	goreleaser release --clean
 
+# Manual fallback only; CI publishes images via .github/workflows/release.yml
 docker-release:
 	@echo "Registry: ${DOCKER_REGISTRY}"
 	@echo "TAG: ${TAG}"

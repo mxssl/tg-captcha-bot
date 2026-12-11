@@ -47,10 +47,10 @@ const (
 )
 
 var (
-	config      Config
-	passedUsers sync.Map
-	bannedUsers sync.Map // tracks users banned by the bot for join message cleanup
-	bot         *tb.Bot
+	config            Config
+	pendingChallenges sync.Map // chatUser -> challenge message ID
+	bannedUsers       sync.Map // chatUser -> *bannedEntry, for join/leave message cleanup
+	bot               *tb.Bot
 
 	tokenRe = regexp.MustCompile(`^[0-9]+:.+$`)
 )
@@ -109,8 +109,23 @@ func main() {
 	bot.Stop()
 }
 
+// chatUser identifies a user within a specific chat, so captcha state
+// from one group never leaks into another.
+type chatUser struct {
+	chat int64
+	user int64
+}
+
+// bannedEntry marks a user banned by the bot so the resulting
+// "user left" service message can be cleaned up.
+type bannedEntry struct{}
+
+// bannedTTL bounds how long a ban marker is kept when no "user left"
+// service message arrives (e.g. the user had already left).
+const bannedTTL = time.Minute
+
 func challengeUser(m *tb.Message) {
-	if m.UserJoined.ID != m.Sender.ID {
+	if m.UserJoined == nil || m.Sender == nil || m.UserJoined.ID != m.Sender.ID {
 		return
 	}
 	log.Printf("User: %v joined the chat: %v", m.UserJoined, m.Chat)
@@ -122,10 +137,8 @@ func challengeUser(m *tb.Message) {
 		}
 	}
 
-	newChatMember := tb.ChatMember{User: m.UserJoined, RestrictedUntil: tb.Forever(), CanSendMessages: false}
-	err := bot.Restrict(m.Chat, &newChatMember)
-	if err != nil {
-		log.Println(err)
+	if err := setPermissions(m.Chat, m.UserJoined, false); err != nil {
+		log.Printf("Can't restrict user %v in chat %v: %v", m.UserJoined, m.Chat, err)
 	}
 
 	inlineKeys := [][]tb.InlineButton{{tb.InlineButton{
@@ -139,98 +152,134 @@ func challengeUser(m *tb.Message) {
 		return
 	}
 
+	key := chatUser{chat: m.Chat.ID, user: m.UserJoined.ID}
+	pendingChallenges.Store(key, challengeMsg.ID)
+
 	time.AfterFunc(config.welcomeTimeout, func() {
-		_, passed := passedUsers.Load(m.UserJoined.ID)
-		if !passed {
-			chatMember := tb.ChatMember{User: m.UserJoined, RestrictedUntil: getBanDuration()}
-			// Mark user as banned for cleanup of "removed" message
-			if config.DeleteJoinMsgOnFail == "yes" {
-				bannedUsers.Store(m.UserJoined.ID, struct{}{})
-			}
-			err := bot.Ban(m.Chat, &chatMember)
-			if err != nil {
+		// CompareAndDelete makes passing and timing out mutually exclusive:
+		// whichever happens first wins, the other becomes a no-op.
+		if !pendingChallenges.CompareAndDelete(key, challengeMsg.ID) {
+			return
+		}
+
+		if config.DeleteJoinMsgOnFail == "yes" {
+			marker := &bannedEntry{}
+			bannedUsers.Store(key, marker)
+			time.AfterFunc(bannedTTL, func() { bannedUsers.CompareAndDelete(key, marker) })
+		}
+		chatMember := tb.ChatMember{User: m.UserJoined, RestrictedUntil: getBanDuration()}
+		if err := bot.Ban(m.Chat, &chatMember); err != nil {
+			log.Printf("Can't ban user %v in chat %v: %v", m.UserJoined, m.Chat, err)
+			bannedUsers.Delete(key)
+		}
+
+		switch config.FailMessageStrategy {
+		case "show":
+			if _, err := bot.Edit(challengeMsg, config.AfterFailMessage); err != nil {
 				log.Println(err)
 			}
-
-			switch config.FailMessageStrategy {
-			case "show":
-				_, err := bot.Edit(challengeMsg, config.AfterFailMessage)
-				if err != nil {
-					log.Println(err)
-				}
-			case "del":
-				err := bot.Delete(challengeMsg)
-				if err != nil {
-					log.Println(err)
-				}
+		case "del":
+			if err := bot.Delete(challengeMsg); err != nil {
+				log.Println(err)
 			}
-			// Delete join message if configured (prevents spam advertising via usernames)
-			if config.DeleteJoinMsgOnFail == "yes" {
-				err = bot.Delete(m)
-				if err != nil {
-					log.Println(err)
-				}
-			}
-
-			log.Printf("User: %v was banned in chat: %v for: %v minutes", m.UserJoined, m.Chat, config.BanDurations)
 		}
-		passedUsers.Delete(m.UserJoined.ID)
+		// Delete join message if configured (prevents spam advertising via usernames)
+		if config.DeleteJoinMsgOnFail == "yes" {
+			if err := bot.Delete(m); err != nil {
+				log.Println(err)
+			}
+		}
+
+		log.Printf("User: %v was banned in chat: %v for: %v minutes", m.UserJoined, m.Chat, config.BanDurations)
 	})
 }
 
 // passChallenge is used when user passed the validation
 func passChallenge(c *tb.Callback) {
-	if c.Message == nil || c.Message.ReplyTo == nil || c.Message.ReplyTo.Sender == nil {
+	if c.Message == nil || c.Message.Chat == nil || c.Sender == nil {
 		return
 	}
-	if c.Message.ReplyTo.Sender.ID != c.Sender.ID {
-		err := bot.Respond(c, &tb.CallbackResponse{Text: "This button isn't for you"})
-		if err != nil {
+	key := chatUser{chat: c.Message.Chat.ID, user: c.Sender.ID}
+	if !pendingChallenges.CompareAndDelete(key, c.Message.ID) {
+		if err := bot.Respond(c, &tb.CallbackResponse{Text: "This button isn't for you"}); err != nil {
 			log.Println(err)
 		}
 		return
 	}
-	passedUsers.Store(c.Sender.ID, struct{}{})
+
+	if err := setPermissions(c.Message.Chat, c.Sender, true); err != nil {
+		log.Printf("Can't lift restrictions for user %v in chat %v: %v", c.Sender, c.Message.Chat, err)
+	}
 
 	switch config.SuccessMessageStrategy {
 	case "show":
-		_, err := bot.Edit(c.Message, config.AfterSuccessMessage)
-		if err != nil {
+		if _, err := bot.Edit(c.Message, config.AfterSuccessMessage); err != nil {
 			log.Println(err)
 		}
 	case "del":
-		err := bot.Delete(c.Message)
-		if err != nil {
+		if err := bot.Delete(c.Message); err != nil {
 			log.Println(err)
 		}
 	}
 
 	log.Printf("User: %v passed the challenge in chat: %v", c.Sender, c.Message.Chat)
-	newChatMember := tb.ChatMember{User: c.Sender, RestrictedUntil: tb.Forever(), CanSendMessages: true}
-	err := bot.Promote(c.Message.Chat, &newChatMember)
-	if err != nil {
-		log.Println(err)
-	}
-	err = bot.Respond(c, &tb.CallbackResponse{Text: "Validation passed!"})
-	if err != nil {
+	if err := bot.Respond(c, &tb.CallbackResponse{Text: "Validation passed!"}); err != nil {
 		log.Println(err)
 	}
 }
 
 // handleUserLeft deletes the "bot removed user" message for banned users
 func handleUserLeft(m *tb.Message) {
-	if m.UserLeft == nil {
+	if m.UserLeft == nil || m.Chat == nil {
 		return
 	}
-	// Check if this user was banned by the bot
-	_, wasBanned := bannedUsers.Load(m.UserLeft.ID)
-	if wasBanned {
-		bannedUsers.Delete(m.UserLeft.ID)
-		err := bot.Delete(m)
-		if err != nil {
+	if _, wasBanned := bannedUsers.LoadAndDelete(chatUser{chat: m.Chat.ID, user: m.UserLeft.ID}); wasBanned {
+		if err := bot.Delete(m); err != nil {
 			log.Println(err)
 		}
 	}
+}
+
+// chatPermissions mirrors the Bot API ChatPermissions object. telebot.v2
+// predates it and sends legacy top-level fields, so it is sent explicitly.
+type chatPermissions struct {
+	CanSendMessages       bool `json:"can_send_messages"`
+	CanSendAudios         bool `json:"can_send_audios"`
+	CanSendDocuments      bool `json:"can_send_documents"`
+	CanSendPhotos         bool `json:"can_send_photos"`
+	CanSendVideos         bool `json:"can_send_videos"`
+	CanSendVideoNotes     bool `json:"can_send_video_notes"`
+	CanSendVoiceNotes     bool `json:"can_send_voice_notes"`
+	CanSendPolls          bool `json:"can_send_polls"`
+	CanSendOtherMessages  bool `json:"can_send_other_messages"`
+	CanAddWebPagePreviews bool `json:"can_add_web_page_previews"`
+}
+
+func allPermissions(allowed bool) chatPermissions {
+	return chatPermissions{
+		CanSendMessages:       allowed,
+		CanSendAudios:         allowed,
+		CanSendDocuments:      allowed,
+		CanSendPhotos:         allowed,
+		CanSendVideos:         allowed,
+		CanSendVideoNotes:     allowed,
+		CanSendVoiceNotes:     allowed,
+		CanSendPolls:          allowed,
+		CanSendOtherMessages:  allowed,
+		CanAddWebPagePreviews: allowed,
+	}
+}
+
+// setPermissions mutes the user (allowed=false) or lifts all restrictions
+// (allowed=true) via restrictChatMember. until_date 0 means "forever".
+func setPermissions(chat *tb.Chat, user *tb.User, allowed bool) error {
+	_, err := bot.Raw("restrictChatMember", map[string]any{
+		"chat_id":     chat.ID,
+		"user_id":     user.ID,
+		"permissions": allPermissions(allowed),
+		"until_date":  0,
+	})
+	return err
 }
 
 func readConfig() (err error) {

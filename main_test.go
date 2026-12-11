@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -121,5 +122,26 @@ func TestIncorrectToken(t *testing.T) {
 
 	if v != "" {
 		t.Errorf(`Case failed. Expected "", Have: %v`, v)
+	}
+}
+
+func TestAllPermissions(t *testing.T) {
+	for _, allowed := range []bool{true, false} {
+		data, err := json.Marshal(allPermissions(allowed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]bool
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 10 {
+			t.Fatalf("expected 10 permission fields, got %d: %s", len(got), data)
+		}
+		for k, v := range got {
+			if v != allowed {
+				t.Errorf("%s = %v, want %v", k, v, allowed)
+			}
+		}
 	}
 }
