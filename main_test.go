@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -137,6 +138,7 @@ func TestAllPermissions(t *testing.T) {
 			"other": r.CanSendOther, "previews": r.CanAddPreviews,
 			"change_info": r.CanChangeInfo, "invite": r.CanInviteUsers,
 			"pin": r.CanPinMessages, "topics": r.CanManageTopics,
+			"react": r.CanReactToMessages, "edit_tag": r.CanEditTag,
 		}
 		for k, v := range perms {
 			if v != allowed {
@@ -176,5 +178,38 @@ func TestJoinedSelf(t *testing.T) {
 				t.Fatalf("joinedSelf = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestAllPermissionsCoversRights guards against telebot adding new member
+// permissions that would silently be sent as false when lifting restrictions.
+func TestAllPermissionsCoversRights(t *testing.T) {
+	// Admin-only rights (Bot API ChatAdministratorRights) and flags that are
+	// not part of ChatPermissions.
+	notMember := map[string]bool{
+		"is_anonymous": true, "can_be_edited": true, "can_post_messages": true,
+		"can_edit_messages": true, "can_delete_messages": true,
+		"can_restrict_members": true, "can_promote_members": true,
+		"can_manage_video_chats": true, "can_manage_chat": true,
+		"can_post_stories": true, "can_edit_stories": true,
+		"can_delete_stories": true, "can_send_media_messages": true,
+		"can_manage_direct_messages": true, "can_manage_tags": true,
+		"can_send_welcome_messages": true,
+	}
+	data, err := json.Marshal(allPermissions(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range got {
+		if notMember[k] || !strings.HasPrefix(k, "can_") {
+			continue
+		}
+		if v != true {
+			t.Errorf("%s is not granted by allPermissions(true); add it or list it as admin-only", k)
+		}
 	}
 }

@@ -309,6 +309,9 @@ func allPermissions(allowed bool) tb.Rights {
 		CanInviteUsers:    allowed,
 		CanPinMessages:    allowed,
 		CanManageTopics:   allowed,
+		// Bot API 10.x member permissions; if omitted they'd be sent as false.
+		CanReactToMessages: allowed,
+		CanEditTag:         allowed,
 	}
 }
 
